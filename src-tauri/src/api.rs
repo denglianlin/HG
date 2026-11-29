@@ -1,6 +1,6 @@
 //! 业务命令：登录 / 列表 / 详情 / 播放 / 互动。
 
-use crate::net::{base, edge};
+use crate::net::{base, direct};
 use crate::session::SessionStore;
 use serde_json::{json, Value};
 use tauri::State;
@@ -20,14 +20,14 @@ impl Api {
     async fn get(&self, path: &str) -> Result<Value, String> {
         let origin = base();
         let token = self.session.token(&origin);
-        edge(&origin, "GET", path, None, token.as_deref()).await
+        direct(&origin, "GET", path, None, token.as_deref()).await
     }
 
     /// POST（游客也可调用，有登录态时带上 token）：新播放接口需要。
     async fn post(&self, path: &str, body: Option<Value>) -> Result<Value, String> {
         let origin = base();
         let token = self.session.token(&origin);
-        edge(&origin, "POST", path, body, token.as_deref()).await
+        direct(&origin, "POST", path, body, token.as_deref()).await
     }
 
     async fn authed(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
@@ -36,7 +36,7 @@ impl Api {
             .session
             .token(&origin)
             .ok_or_else(|| "请先登录".to_string())?;
-        edge(&origin, method, path, body, Some(&token)).await
+        direct(&origin, method, path, body, Some(&token)).await
     }
 }
 
@@ -318,7 +318,7 @@ pub async fn api_login(
     password: String,
 ) -> Result<Value, String> {
     let origin = base();
-    let data = edge(
+    let data = direct(
         &origin,
         "POST",
         "/api/account/loginByPassword",
@@ -355,7 +355,7 @@ pub async fn api_register(
     if !email.trim().is_empty() {
         body["email"] = json!(email);
     }
-    let data = edge(
+    let data = direct(
         &origin,
         "POST",
         "/api/account/registerByPassword",
@@ -380,7 +380,7 @@ pub async fn api_register(
 pub async fn api_logout(state: State<'_, Api>) -> Result<Value, String> {
     let origin = base();
     let token = state.session.token(&origin);
-    let _ = edge(
+    let _ = direct(
         &origin,
         "POST",
         "/api/account/logout",
@@ -396,7 +396,7 @@ pub async fn api_logout(state: State<'_, Api>) -> Result<Value, String> {
 pub async fn api_me(state: State<'_, Api>) -> Result<Value, String> {
     let origin = base();
     let token = state.session.token(&origin);
-    let me = edge(&origin, "GET", "/api/account/me", None, token.as_deref()).await?;
+    let me = direct(&origin, "GET", "/api/account/me", None, token.as_deref()).await?;
     if base() != origin {
         return Err("读取账号期间线路已变化".into());
     }
