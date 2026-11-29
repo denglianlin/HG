@@ -3,7 +3,7 @@ import { api, APP_VERSION, hostOf, logLine, platform, type UpdateInfo } from "..
 import { useStore } from "../store";
 import { Modal, Toggle } from "../components/ui";
 import LinePicker from "../components/LinePicker";
-import { copyPlaybackLog, initPlaybackLog, setPlaybackLog, usePlaybackLog } from "../playbackDiagnostics";
+import { copyPlaybackLog, initPlaybackLog, playbackLogApi, setPlaybackLog, usePlaybackLog } from "../playbackDiagnostics";
 import { IBack, IBoltF, IBroom, IChevR, IHeart, IInfo, ILink, ILockF, IMoon, IRefresh, ISettings, ISun, IVolMute } from "../icons";
 
 /* 独立设置页：线路 / 外观 / 播放 / 本地数据 / 清理缓存 / 网络诊断 / 关于
@@ -18,8 +18,10 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
   const [checking, setChecking] = useState(false);
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
   const [diag, setDiag] = useState<string | null>(null);
+  const [diagTitle, setDiagTitle] = useState("网络诊断");
   const playbackLog = usePlaybackLog();
   const [copyingLog, setCopyingLog] = useState(false);
+  const [viewingLog, setViewingLog] = useState(false);
 
   const readLine = () => {
     api.lineState().then((s) => setLineBase(s.base)).catch(() => {});
@@ -142,6 +144,7 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
               try {
                 const text = JSON.stringify(await api.netDiag(), null, 2);
                 logLine(`[net_diag] ${text}`);
+                setDiagTitle("网络诊断");
                 setDiag(text);
                 await navigator.clipboard?.writeText(text).catch(() => {});
                 toast("网络诊断结果已显示", "ok");
@@ -179,6 +182,25 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
               <div className="flex-1 min-w-0">
                 <div className="text-[12.5px] text-on">{copyingLog ? "正在复制…" : "复制播放诊断日志"}</div>
                 <div className="text-[10.5px] text-mut break-all">{playbackLog.path || "日志仅保存在本机"}</div>
+              </div>
+              <IChevR size={15} className="text-mut" />
+            </button>
+            {/* iOS 的 WKWebView 会拦剪贴板，复制走不通时直接在屏上看日志（可截图） */}
+            <button disabled={!playbackLog.ready || playbackLog.pending || viewingLog} onClick={async () => {
+              setViewingLog(true);
+              try {
+                const text = await playbackLogApi.read();
+                if (!text) { toast("尚无诊断日志，请开启后复现问题", "info"); return; }
+                const lines = text.split("\n");
+                setDiagTitle("播放诊断日志");
+                setDiag(lines.length > 200 ? `（仅显示最后 200 行，共 ${lines.length} 行）\n${lines.slice(-200).join("\n")}` : text);
+              } catch (e) { toast((e as Error).message || "读取日志失败", "info"); }
+              finally { setViewingLog(false); }
+            }} className="w-full flex items-center gap-3 px-3.5 py-3 text-left pressable disabled:opacity-60">
+              <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><IInfo size={16} /></span>
+              <div className="flex-1 min-w-0">
+                <div className="text-[12.5px] text-on">{viewingLog ? "正在读取…" : "查看播放诊断日志"}</div>
+                <div className="text-[10.5px] text-mut">直接显示在屏幕上（iOS 剪贴板被拦时用这个），显示最近 200 行</div>
               </div>
               <IChevR size={15} className="text-mut" />
             </button>
@@ -299,7 +321,7 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
 
       <Modal open={diag !== null} onClose={() => setDiag(null)} width={420}>
         <div className="p-5">
-          <div className="text-[15px] font-bold text-on">网络诊断</div>
+          <div className="text-[15px] font-bold text-on">{diagTitle}</div>
           <pre className="mt-3 max-h-[320px] scroll-y rounded-(--r-sm) bg-s2 p-3 text-[11px] text-mut whitespace-pre-wrap break-all">{diag}</pre>
           <button onClick={() => setDiag(null)} className="mt-4 w-full h-9 rounded-(--r-ctl) bg-s3 text-[12.5px] text-on pressable">知道了</button>
         </div>
