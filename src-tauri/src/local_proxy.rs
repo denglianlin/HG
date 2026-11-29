@@ -5,7 +5,8 @@
 //! `media::handle` 本已能以正确类型（application/vnd.apple.mpegurl）重发清单，
 //! 但它挂在 hg:// 自定义协议上，原生播放器取不到。于是起一个只监听回环地址的
 //! 极简 HTTP 服务，把同一套逻辑以 http://127.0.0.1:PORT/hls?u=… /seg?u=… 暴露出来。
-//! 仅放行视频 CDN（hzjvlo.cn / drleao.cn 及其子域），不作通用代理。
+//! 仅放行视频 CDN（hzjvlo.cn / drleao.cn / tjyyjk.cn / qnlycc.cn 及其子域），不作通用代理。
+//! 注意：站方换 CDN 域名后必须同步更新 allowed_target，否则原生播放器会 403（code=4）。
 //! 不引新依赖：只用已有的 tokio + percent-encoding + url。
 
 use once_cell::sync::Lazy;
@@ -43,6 +44,11 @@ fn allowed_target(raw: &str) -> bool {
         || host.ends_with(".hzjvlo.cn")
         || host == "drleao.cn"
         || host.ends_with(".drleao.cn")
+        // 2026-11-29 起站方播放 CDN 已换：清单 yd-lphu-hls.tjyyjk.cn，分片/密钥 tp*.qnlycc.cn，封面 pic.qnlycc.cn
+        || host == "tjyyjk.cn"
+        || host.ends_with(".tjyyjk.cn")
+        || host == "qnlycc.cn"
+        || host.ends_with(".qnlycc.cn")
 }
 
 fn reason(status: u16) -> &'static str {
@@ -224,6 +230,12 @@ async fn serve(reader: &mut BufReader<TcpStream>, origin: &str) -> Vec<u8> {
         .map(dec)
         .unwrap_or_default();
     if !allowed_target(&target_url) {
+        // 记一笔再拒：否则播放日志里连这一步都看不到，下次换 CDN 又只能靠猜。
+        let route = if path == "/hls" { "playlist" } else { "segment_or_key" };
+        crate::playback_log::record(
+            "proxy.target_denied",
+            serde_json::json!({"route": route, "resource": crate::playback_log::resource_id(&target_url)}),
+        );
         return error_response(403);
     }
     let resp = crate::media::handle(&path, &query, origin).await;
@@ -320,6 +332,14 @@ mod tests {
         assert!(allowed_target(
             "https://tp2.drleao.cn/videos5/a/crypt.key?auth_key=1"
         ));
+        // 2026-11-29 起的新 CDN：清单、分片/密钥、封面
+        assert!(allowed_target(
+            "https://yd-lphu-hls.tjyyjk.cn/videos5/a/a.m3u8?auth_key=1"
+        ));
+        assert!(allowed_target(
+            "https://tp8.qnlycc.cn/videos5/a/crypt.key?auth_key=1"
+        ));
+        assert!(allowed_target("https://pic.qnlycc.cn/videos5/a/cover.jpg"));
         assert!(!allowed_target("https://evil.example/a.m3u8"));
         assert!(!allowed_target("http://hzjvlo.cn/a.m3u8"));
     }
