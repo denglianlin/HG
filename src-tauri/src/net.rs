@@ -464,7 +464,175 @@ fn edge_redirect_target(
     network_policy::redirect_target(current, location)
 }
 
-/// 业务请求：走边缘信封。
+/// 业务请求：直连站点 API（不再经过边缘信封）。
+///
+/// 站方于 2026-11-29 停用了 `/api/edge/request`（固定线路与镜像线一律回
+/// `503 {"msg":"接口已停用"}`），而直接接口（`GET /api/videos`、
+/// `GET /api/videos/{id}`、`POST /api/videos/{id}/episodes/{ep}/playback` 等）
+/// 仍正常返回。业务调用一律走这里；`edge()` 保留作备用，不再被调用。
+/// 返回体与 `edge()` 一致：成功时返回 `data` 字段，失败时返回 `msg` 作错误。
+pub async fn direct(
+    origin: &str,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    token: Option<&str>,
+) -> Result<Value, String> {
+    let cur = normalize_base(origin).ok_or("业务请求必须使用安全 HTTPS 线路")?;
+    if network_policy::strict_security()
+        && (token.is_some()
+            || matches!(
+                path,
+                "/api/account/loginByPassword" | "/api/account/registerByPassword"
+            ))
+        && !trusted_auth_origin(&cur)
+    {
+        return Err("镜像线路仅供游客浏览；登录/注册请切换到固定线路".into());
+    }
+    let url = format!("{cur}{path}");
+    let referer = format!("{cur}/");
+    let token = token.map(|s| s.to_string());
+
+    static NEXT_DIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let request = NEXT_DIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let line_host = url::Url::parse(&cur)
+        .unwrap()
+        .host_str()
+        .unwrap()
+        .to_string();
+    let operation = edge_operation(path);
+    let mut attempt = 0;
+    let guest_get = method.eq_ignore_ascii_case("GET") && body.is_none() && token.is_none();
+    // 取播放地址的 POST 没有副作用，和 GET 一样允许重试
+    let can_retry = (method.eq_ignore_ascii_case("GET") && body.is_none())
+        || (method.eq_ignore_ascii_case("POST") && operation == "play");
+    let value = with_retry(can_retry, || {
+        attempt += 1;
+        let attempt = attempt;
+        let token = token.clone();
+        let url = url.clone();
+        let referer = referer.clone();
+        let line_host = line_host.clone();
+        let method = method.to_string();
+        let body = body.clone();
+        async move {
+            let started = Instant::now();
+            crate::playback_log::record("api.begin", json!({"request": request, "attempt": attempt, "operation": operation, "method": method, "line_host": line_host}));
+            let mut status_code = None;
+            let mut headers_ms = None;
+            let mut target_host = line_host.clone();
+            let mut response_kind = "unknown";
+            let mut gateway = "other";
+            let result = async {
+                let mut next = network_policy::parse_target(&url)?;
+                for hop in 0..=5 {
+                    let (target, client) = client_for(next.as_str()).await?;
+                    target_host = target.host_str().unwrap_or("").to_string();
+                    let mut req = if method.eq_ignore_ascii_case("GET") {
+                        client.get(target.clone())
+                    } else {
+                        client.post(target.clone())
+                    };
+                    req = req
+                        .header("Accept", "application/json")
+                        .header("Referer", &referer);
+                    if let Some(b) = &body {
+                        req = req.json(b);
+                    }
+                    if let Some(t) = token.as_deref() {
+                        if !t.is_empty() {
+                            req = req.header("Authorization", format!("Bearer {t}"));
+                        }
+                    }
+                    let resp = req.send().await.map_err(|e| err_text(&e))?;
+                    let status = resp.status();
+                    status_code = Some(status.as_u16());
+                    headers_ms = Some(started.elapsed().as_millis() as u64);
+                    let ctype = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    response_kind = if ctype.contains("json") {
+                        "json"
+                    } else if ctype.contains("html") {
+                        "html"
+                    } else {
+                        "other"
+                    };
+                    gateway = if resp.headers().contains_key("x-amz-cf-id") {
+                        "cloudfront"
+                    } else if resp.headers().contains_key("cf-ray") {
+                        "cloudflare"
+                    } else {
+                        "other"
+                    };
+                    // 逐跳重建并检查客户端；直接调用不改方法，只跟随游客 GET 的重定向。
+                    if status.is_redirection() {
+                        if hop == 5 {
+                            return Err("重定向次数超过限制".into());
+                        }
+                        let location = resp
+                            .headers()
+                            .get(reqwest::header::LOCATION)
+                            .and_then(|h| h.to_str().ok())
+                            .ok_or("重定向缺少有效 Location")?;
+                        next = edge_redirect_target(&target, status.as_u16(), location, guest_get)?;
+                        continue;
+                    }
+                    let text = resp.text().await.map_err(|e| err_text(&e))?;
+                    if status.as_u16() == 401 || status.as_u16() == 403 {
+                        return Err("401".to_string());
+                    }
+                    if !status.is_success() {
+                        return Err(format!(
+                            "HTTP {status}: {}",
+                            text.chars().take(160).collect::<String>()
+                        ));
+                    }
+                    if text.trim().is_empty() {
+                        return Ok(Value::Null);
+                    }
+                    return serde_json::from_str::<Value>(&text)
+                        .map_err(|e| format!("{e}: {}", text.chars().take(160).collect::<String>()));
+                }
+                Err("重定向次数超过限制".into())
+            }
+            .await;
+            crate::playback_log::record("api.end", json!({
+                "request": request, "attempt": attempt, "operation": operation, "method": method,
+                "line_host": line_host, "target_host": target_host, "status": status_code,
+                "headers_ms": headers_ms, "elapsed_ms": started.elapsed().as_millis() as u64,
+                "response_kind": response_kind, "gateway": gateway,
+                "business_status": result.as_ref().ok().and_then(|v: &Value| v.get("status")).and_then(Value::as_i64),
+                "error_kind": result.as_ref().err().map(|e: &String| crate::playback_log::error_kind(e)),
+                "retryable": can_retry && result.as_ref().err().is_some_and(|e| retryable_error(e)),
+            }));
+            result
+        }
+    })
+    .await?;
+
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
+
+    if value.get("status").and_then(|v| v.as_i64()) == Some(1) {
+        Ok(value.get("data").cloned().unwrap_or(Value::Null))
+    } else {
+        Err(value
+            .get("msg")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("接口返回失败")
+            .to_string())
+    }
+}
+
+/// 业务请求：走边缘信封（已停用，保留作备用）。
+///
+/// 站方于 2026-11-29 停用了 `/api/edge/request`（回 `503 {"msg":"接口已停用"}`），
+/// 业务调用已改走 [`direct`]；此函数不再被调用。
 pub async fn edge(
     origin: &str,
     method: &str,
