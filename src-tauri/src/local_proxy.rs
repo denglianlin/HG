@@ -5,18 +5,25 @@
 //! `media::handle` 本已能以正确类型（application/vnd.apple.mpegurl）重发清单，
 //! 但它挂在 hg:// 自定义协议上，原生播放器取不到。于是起一个只监听回环地址的
 //! 极简 HTTP 服务，把同一套逻辑以 http://127.0.0.1:PORT/hls?u=… /seg?u=… 暴露出来。
-//! 仅放行视频 CDN（hzjvlo.cn / drleao.cn / tjyyjk.cn / qnlycc.cn 及其子域），不作通用代理。
-//! 注意：站方换 CDN 域名后必须同步更新 allowed_target，否则原生播放器会 403（code=4）。
+//! 放行规则：静态种子名单（历代视频 CDN）＋运行时动态学习——站方轮换 CDN 域名
+//! 很频繁（qnlycc.cn 2026-11-29 → hfdqcn.cn 2026-12-11），写死名单每次轮换都会
+//! 403。动态学习：proxy_play_url 登记清单域名，/hls 返回前从重写后的清单里登记
+//! 分片/密钥域名，之后 /seg 才放行。不作通用代理：没在清单里出现过的域名仍拒绝。
 //! 不引新依赖：只用已有的 tokio + percent-encoding + url。
 
 use once_cell::sync::Lazy;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
+use std::collections::HashSet;
 use std::io::Write as _;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 
 static SERVER: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
+
+/// 运行时从播放清单里学到的 CDN 域名（精确主机名）。
+static DYNAMIC_HOSTS: Lazy<std::sync::Mutex<HashSet<String>>> =
+    Lazy::new(|| std::sync::Mutex::new(HashSet::new()));
 
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 
@@ -28,7 +35,47 @@ fn dec(s: &str) -> String {
     percent_decode_str(s).decode_utf8_lossy().to_string()
 }
 
+/// 登记一个 https 目标的域名到动态名单（清单域名、分片/密钥域名都走这里）。
+fn register_target_host(raw: &str) {
+    let Ok(u) = url::Url::parse(raw) else {
+        return;
+    };
+    if u.scheme() != "https" {
+        return;
+    }
+    let Some(host) = u.host_str() else {
+        return;
+    };
+    if let Ok(mut set) = DYNAMIC_HOSTS.lock() {
+        // 防无界增长：轮换再勤也用不到几百个域名，满了就清掉重学。
+        if set.len() >= 512 {
+            set.clear();
+        }
+        set.insert(host.to_ascii_lowercase());
+    }
+}
+
+/// 从重写后的清单正文里学习分片/密钥域名：正文里的地址形如
+/// `{origin}/seg?u={enc(原始地址)}`（KEY/MAP 等 URI 属性同样改写），
+/// 把 u 参数解码后登记其域名。必须在清单回给播放器之前调用，
+/// 这样播放器随后请求分片/密钥时名单已经就绪。
+fn learn_hosts_from_playlist(body: &[u8]) {
+    let text = String::from_utf8_lossy(body);
+    for marker in ["/seg?u=", "/hls?u="] {
+        let mut rest = text.as_ref();
+        while let Some(pos) = rest.find(marker) {
+            let after = &rest[pos + marker.len()..];
+            let end = after
+                .find(|c: char| c == '"' || c == '\'' || c.is_whitespace())
+                .unwrap_or(after.len());
+            register_target_host(&dec(&after[..end]));
+            rest = &after[end..];
+        }
+    }
+}
+
 /// 只放行视频 CDN，避免本机服务被当成通用代理。
+/// 静态种子名单兜底 + 动态名单覆盖站方轮换的新域名。
 fn allowed_target(raw: &str) -> bool {
     let Ok(u) = url::Url::parse(raw) else {
         return false;
@@ -40,15 +87,25 @@ fn allowed_target(raw: &str) -> bool {
         return false;
     };
     let host = host.to_ascii_lowercase();
+    if DYNAMIC_HOSTS
+        .lock()
+        .map(|set| set.contains(&host))
+        .unwrap_or(false)
+    {
+        return true;
+    }
     host == "hzjvlo.cn"
         || host.ends_with(".hzjvlo.cn")
         || host == "drleao.cn"
         || host.ends_with(".drleao.cn")
-        // 2026-11-29 起站方播放 CDN 已换：清单 yd-lphu-hls.tjyyjk.cn，分片/密钥 tp*.qnlycc.cn，封面 pic.qnlycc.cn
+        // 2026-11-29 起：清单 yd-lphu-hls.tjyyjk.cn，分片/密钥 tp*.qnlycc.cn，封面 pic.qnlycc.cn
         || host == "tjyyjk.cn"
         || host.ends_with(".tjyyjk.cn")
         || host == "qnlycc.cn"
         || host.ends_with(".qnlycc.cn")
+        // 2026-12-11 起分片/密钥又轮换到 tp*.hfdqcn.cn（动态名单本可自愈，静态也补上兜底）
+        || host == "hfdqcn.cn"
+        || host.ends_with(".hfdqcn.cn")
 }
 
 fn reason(status: u16) -> &'static str {
@@ -239,6 +296,11 @@ async fn serve(reader: &mut BufReader<TcpStream>, origin: &str) -> Vec<u8> {
         return error_response(403);
     }
     let resp = crate::media::handle(&path, &query, origin).await;
+    if path == "/hls" && resp.status().is_success() {
+        // 清单回给播放器之前先把分片/密钥域名学进动态名单，
+        // 否则站方一轮换 CDN，分片/密钥就会被自己的白名单 403（code=3）。
+        learn_hosts_from_playlist(resp.body());
+    }
     build_response(resp, range.as_deref(), method == "HEAD")
 }
 
@@ -303,6 +365,9 @@ pub async fn proxy_play_url(src: String) -> Result<String, String> {
     if !(src.starts_with("http://") || src.starts_with("https://")) {
         return Err("只支持 http(s) 播放地址".into());
     }
+    // 清单地址来自站点 API，是可信入口：先登记其域名，
+    // 这样连清单域名本身轮换了也能放行，不必等静态名单更新。
+    register_target_host(&src);
     let origin = ensure_origin().await?;
     Ok(format!("{origin}/hls?u={}", enc(&src)))
 }
@@ -340,7 +405,33 @@ mod tests {
             "https://tp8.qnlycc.cn/videos5/a/crypt.key?auth_key=1"
         ));
         assert!(allowed_target("https://pic.qnlycc.cn/videos5/a/cover.jpg"));
+        // 2026-12-11 起分片/密钥轮换到 hfdqcn.cn
+        assert!(allowed_target(
+            "https://tp1.hfdqcn.cn/videos5/a/crypt.key?auth_key=1"
+        ));
         assert!(!allowed_target("https://evil.example/a.m3u8"));
         assert!(!allowed_target("http://hzjvlo.cn/a.m3u8"));
+    }
+
+    #[test]
+    fn dynamic_allowlist_learns_rotated_hosts() {
+        // 没学过的域名先拒绝；从重写后的清单里学到之后放行。
+        assert!(!allowed_target(
+            "https://tp9.rotation-test.example/videos5/a/a0.ts?auth_key=1"
+        ));
+        let playlist = format!(
+            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"http://127.0.0.1:9/seg?u={}\"\nhttp://127.0.0.1:9/seg?u={}\n",
+            enc("https://tp9.rotation-test.example/videos5/a/crypt.key?auth_key=1"),
+            enc("https://tp9.rotation-test.example/videos5/a/a0.ts?auth_key=1")
+        );
+        learn_hosts_from_playlist(playlist.as_bytes());
+        assert!(allowed_target(
+            "https://tp9.rotation-test.example/videos5/a/a0.ts?auth_key=1"
+        ));
+        // http 不登记、也不放行。
+        register_target_host("http://tp8.rotation-test.example/a.ts");
+        assert!(!allowed_target(
+            "http://tp8.rotation-test.example/a.ts"
+        ));
     }
 }
